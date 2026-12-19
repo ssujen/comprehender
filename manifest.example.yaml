@@ -1,0 +1,70 @@
+# Sample Comprehender Batch Ingestion Manifest
+#
+# Copy and customize:
+#   cp manifest.example.yaml manifest.yaml
+#   uv run comprehender batch ./manifest.yaml
+#   uv run comprehender batch ./manifest.yaml --dry-run   # preview without writing to FalkorDB
+#
+# Notes:
+# - All sources listed under the same World share World-scoped entity resolution
+#   (e.g., Book 1 + Book 2 + Episode videos merge characters cleanly within that World,
+#   while separate Worlds never collide on identical names).
+# - Relative `path` values are resolved relative to this manifest file's directory.
+# - Each source runs with checkpoint resume and fault isolation (one failure will not
+#   abort the remaining sources in the batch).
+# - Supported source `type` values:
+#     book | document | url | youtube | youtube_playlist | video
+
+worlds:
+  # Example 1: Multi-volume fantasy series combining local books, notes, and a YouTube playlist
+  - name: "Eldoria Chronicles"
+    lang: en  # Output language: auto | en | ja
+    sources:
+      # Local EPUB or PDF book
+      - type: book
+        path: ./books/eldoria_vol1.epub
+
+      # Second volume in the same World (characters/locations merge with vol1)
+      - type: book
+        path: ./books/eldoria_vol2.pdf
+
+      # Folder of Markdown/text lore notes or journals
+      - type: document
+        path: ./notes/eldoria_lore/
+
+      # YouTube playlist or channel (expanded in order via yt-dlp)
+      - type: youtube_playlist
+        url: https://www.youtube.com/playlist?list=PLxxxxxxxxxxxxxxxx
+        visual: true             # Extract ffmpeg keyframes + run Gemma 4 vision analysis
+        frames_per_window: 2     # 1..8 keyframes sampled per narrative window
+        window_seconds: 240      # 30..1800 seconds per window
+        sub_lang: en             # Preferred caption language (optional)
+        max_videos: 10           # Limit number of videos ingested from the playlist
+
+  # Example 2: Public-domain web text (Project Gutenberg / web article)
+  - name: "Regency England"
+    lang: en
+    sources:
+      - type: url
+        url: https://www.gutenberg.org/files/1342/1342-0.txt
+
+  # Example 3: Japanese light-novel / manga video series (single YouTube video + local episodes)
+  - name: "Isekai Saga"
+    lang: ja
+    sources:
+      # Single YouTube video with optional clip range
+      - type: youtube
+        url: https://www.youtube.com/watch?v=xxxxxxxxxxx
+        visual: true
+        frames_per_window: 2
+        sub_lang: ja
+        # Optional: ingest only a segment of a long video (in seconds)
+        # start_sec: 0
+        # end_sec: 1800
+
+      # Local video file or directory of .mp4/.mkv/.webm episodes (transcript-only mode)
+      - type: video
+        path: ./episodes/isekai_saga/
+        visual: false
+        sub_lang: ja
+        max_videos: 5
