@@ -89,11 +89,12 @@ class Settings(BaseSettings):
             if self.story_llm_base_url and self.story_llm_base_url.strip()
             else self.llm_base_url
         )
-        api_key = (
-            self.story_llm_api_key.strip()
-            if self.story_llm_api_key and self.story_llm_api_key.strip()
-            else self.llm_api_key
-        )
+        if self.story_llm_api_key and self.story_llm_api_key.strip():
+            api_key = self.story_llm_api_key.strip()
+        elif "aiplatform.googleapis.com" in base_url.lower():
+            api_key = "adc"
+        else:
+            api_key = self.llm_api_key
         model = (
             (model_override or "").strip()
             or (self.story_llm_model.strip() if self.story_llm_model and self.story_llm_model.strip() else "")

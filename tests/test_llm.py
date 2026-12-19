@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+from openai import APIStatusError
 
 from comprehender.config import Settings
-from comprehender.llm import OllamaOpenAIClient, extract_json_payload
+from comprehender.llm import (
+    OllamaOpenAIClient,
+    _VertexTokenProvider,
+    extract_json_payload,
+    is_vertex_ai_url,
+    uses_vertex_adc,
+)
 from comprehender.models import CastExtractionResult
 
 
@@ -197,6 +205,7 @@ def test_ollama_vision_structured_sends_images_field(
 
 def test_settings_for_story_llm_and_embed_texts(monkeypatch: pytest.MonkeyPatch) -> None:
     s = Settings(
+        _env_file=None,
         llm_base_url="http://localhost:11434/v1",
         llm_model="gemma4:e4b",
         story_llm_model="gemma4:27b",
@@ -239,3 +248,138 @@ def test_complete_text_strips_think_tags(monkeypatch: pytest.MonkeyPatch) -> Non
     client = OllamaOpenAIClient(Settings(llm_base_url="http://localhost:11434/v1"))
     prose = client.complete_text("sys", "draft")
     assert prose == "The rain fell softly over Cloudspire."
+
+
+def test_vertex_ai_url_and_adc_detection_and_story_settings() -> None:
+    global_url = (
+        "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/endpoints/openapi"
+    )
+    regional_url = (
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/"
+        "locations/us-central1/endpoints/openapi"
+    )
+    assert is_vertex_ai_url(global_url)
+    assert is_vertex_ai_url(regional_url)
+    assert not is_vertex_ai_url("https://generativelanguage.googleapis.com/v1beta/openai/")
+    assert not is_vertex_ai_url("http://localhost:11434/v1")
+
+    assert uses_vertex_adc(global_url, "adc")
+    assert uses_vertex_adc(global_url, "")
+    assert not uses_vertex_adc(global_url, "ya29.explicit-static-token")
+
+    # for_story_llm must default to 'adc' for Vertex AI instead of leaking local API key
+    s = Settings(
+        _env_file=None,
+        llm_base_url="http://127.0.0.1:8888/v1",
+        llm_api_key="sk-local-secret",
+        story_llm_base_url=global_url,
+        story_llm_api_key="",
+        story_llm_model="google/gemini-helium",
+        story_llm_think=True,
+    )
+    story_s = s.for_story_llm()
+    assert story_s.llm_api_key == "adc"
+    assert story_s.llm_model == "google/gemini-helium"
+    assert story_s.llm_think is True
+
+
+def test_vertex_token_provider_adc_refresh_and_gcloud_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import google.auth
+
+    refresh_calls = 0
+
+    class FakeCreds:
+        def __init__(self) -> None:
+            self.token: str | None = None
+            self.valid = False
+            self.expiry: datetime | None = None
+
+        def refresh(self, _request: Any) -> None:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            self.token = f"ya29.adc-token-{refresh_calls}"
+            self.valid = True
+            self.expiry = datetime.now(UTC) + timedelta(minutes=50)
+
+    fake_creds = FakeCreds()
+    monkeypatch.setattr(google.auth, "default", lambda scopes=None: (fake_creds, "proj"))
+
+    provider = _VertexTokenProvider()
+    assert provider.get_token() == "ya29.adc-token-1"
+    # Second call reuses cached valid token
+    assert provider.get_token() == "ya29.adc-token-1"
+    assert refresh_calls == 1
+
+    # Expiring within margin triggers refresh
+    fake_creds.expiry = datetime.now(UTC) + timedelta(seconds=30)
+    assert provider.get_token() == "ya29.adc-token-2"
+    assert refresh_calls == 2
+
+    # When ADC fails, falls back to gcloud CLI
+    import subprocess
+
+    def fail_adc(scopes: Any = None) -> Any:
+        raise RuntimeError("no ADC")
+
+    monkeypatch.setattr(google.auth, "default", fail_adc)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout="ya29.gcloud-token\n", stderr=""),
+    )
+    fallback_provider = _VertexTokenProvider()
+    assert fallback_provider.get_token() == "ya29.gcloud-token"
+
+
+def test_vertex_client_skips_ollama_probe_and_check_health_handles_404_and_401(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Ensure Ollama /api/version probe is never called for Vertex AI
+    def fail_get(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Should not probe /api/version for Vertex AI")
+
+    monkeypatch.setattr(httpx, "get", fail_get)
+
+    vertex_url = (
+        "https://aiplatform.googleapis.com/v1/projects/ssujen-ai-cloud/"
+        "locations/global/endpoints/openapi"
+    )
+    settings = Settings(
+        llm_base_url=vertex_url,
+        llm_api_key="adc",
+        llm_model="google/gemini-helium",
+        llm_think=True,
+    )
+    client = OllamaOpenAIClient(settings)
+    assert client._vertex_token_provider is not None
+    assert client._detect_ollama_native() is False
+
+    monkeypatch.setattr(client._vertex_token_provider, "get_token", lambda: "ya29.live-token")
+
+    # Simulate Vertex AI returning 404 on GET /models (normal for /endpoints/openapi)
+    req = httpx.Request("GET", f"{vertex_url}/models")
+    resp_404 = httpx.Response(404, json={"error": {"message": "not found"}}, request=req)
+
+    class Models404:
+        def list(self) -> Any:
+            raise APIStatusError("Not Found", response=resp_404, body=None)
+
+    client.client = SimpleNamespace(models=Models404())  # type: ignore[assignment]
+    ok, msg = client.check_health()
+    assert ok is True
+    assert "GCP ADC auto-refresh" in msg
+    assert "google/gemini-helium" in msg
+
+    # Simulate 401 unauthorized surfacing as unhealthy
+    resp_401 = httpx.Response(401, json={"error": {"message": "invalid token"}}, request=req)
+
+    class Models401:
+        def list(self) -> Any:
+            raise APIStatusError("Unauthorized", response=resp_401, body=None)
+
+    client.client = SimpleNamespace(models=Models401())  # type: ignore[assignment]
+    ok_401, msg_401 = client.check_health()
+    assert ok_401 is False
+    assert "401" in msg_401

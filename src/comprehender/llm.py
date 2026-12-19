@@ -1,21 +1,140 @@
-"""Ollama (native /api/chat + OpenAI-compatible) LLM client tuned for Gemma 4 E4B structured outputs."""
+"""Ollama (native /api/chat), OpenAI-compatible, and Google Cloud Vertex AI LLM client."""
 
 from __future__ import annotations
 
 import contextlib
 import json
 import re
+import subprocess
+import threading
+import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any, Protocol, TypeVar
+from urllib.parse import urlparse
 
 import httpx
-from openai import APIConnectionError, APITimeoutError, BadRequestError, OpenAI, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    BadRequestError,
+    OpenAI,
+    RateLimitError,
+)
 from pydantic import BaseModel, ValidationError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from comprehender.config import Settings
 
 T = TypeVar("T", bound=BaseModel)
+
+_VERTEX_ADC_SENTINELS = frozenset(
+    {"", "adc", "auto", "gcloud", "vertex", "vertex-adc", "ollama", "your_gcp_access_token"}
+)
+
+
+def is_vertex_ai_url(base_url: str) -> bool:
+    """Return True if `base_url` points to a Google Cloud Vertex AI endpoint."""
+    host = (urlparse(base_url.strip()).hostname or "").lower()
+    return host == "aiplatform.googleapis.com" or host.endswith("-aiplatform.googleapis.com")
+
+
+def uses_vertex_adc(base_url: str, api_key: str) -> bool:
+    """Return True when Vertex AI should authenticate via GCP ADC / gcloud instead of a static key."""
+    return is_vertex_ai_url(base_url) and api_key.strip().lower() in _VERTEX_ADC_SENTINELS
+
+
+class _VertexTokenProvider:
+    """Thread-safe Google Cloud OAuth2 access token provider with automatic refresh."""
+
+    _SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
+    _REFRESH_MARGIN_SECONDS = 120.0
+    _GCLOUD_CACHE_SECONDS = 2700.0  # 45 minutes (GCP OAuth2 tokens expire after 60 minutes)
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._credentials: Any = None
+        self._gcloud_token: str | None = None
+        self._gcloud_expires_at: float = 0.0
+
+    def _refresh_via_google_auth(self) -> str:
+        import google.auth
+        import google.auth.transport.requests
+
+        if self._credentials is None:
+            self._credentials, _ = google.auth.default(scopes=list(self._SCOPES))
+
+        creds = self._credentials
+        needs_refresh = not getattr(creds, "token", None) or not getattr(creds, "valid", False)
+        if not needs_refresh:
+            expiry = getattr(creds, "expiry", None)
+            if expiry is not None:
+                now = datetime.now(UTC)
+                exp_dt = expiry.replace(tzinfo=UTC) if expiry.tzinfo is None else expiry
+                if (exp_dt - now).total_seconds() < self._REFRESH_MARGIN_SECONDS:
+                    needs_refresh = True
+
+        if needs_refresh:
+            creds.refresh(google.auth.transport.requests.Request())
+
+        token = getattr(creds, "token", None)
+        if not token:
+            raise RuntimeError("google-auth returned an empty access token.")
+        return str(token)
+
+    def _refresh_via_gcloud(self) -> str:
+        now = time.monotonic()
+        if self._gcloud_token and now < self._gcloud_expires_at:
+            return self._gcloud_token
+
+        last_err = ""
+        for cmd in (
+            ["gcloud", "auth", "application-default", "print-access-token"],
+            ["gcloud", "auth", "print-access-token"],
+        ):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                last_err = str(exc)
+                break
+            except subprocess.TimeoutExpired as exc:
+                last_err = f"Timed out running {' '.join(cmd)}: {exc}"
+                continue
+
+            token = proc.stdout.strip()
+            if proc.returncode == 0 and token:
+                self._gcloud_token = token
+                self._gcloud_expires_at = now + self._GCLOUD_CACHE_SECONDS
+                return token
+            last_err = proc.stderr.strip() or f"exit code {proc.returncode}"
+
+        raise RuntimeError(last_err or "gcloud did not return an access token")
+
+    def get_token(self) -> str:
+        """Return a fresh Google Cloud OAuth2 access token via ADC or gcloud fallback."""
+        with self._lock:
+            adc_error: Exception | None = None
+            try:
+                return self._refresh_via_google_auth()
+            except Exception as exc:  # noqa: BLE001
+                adc_error = exc
+
+            try:
+                return self._refresh_via_gcloud()
+            except Exception as gcloud_exc:
+                raise RuntimeError(
+                    "Unable to obtain a Google Cloud access token for Vertex AI. "
+                    "Run `gcloud auth application-default login` (or `gcloud auth login`), "
+                    "or set a valid access token in COMPREHENDER_STORY_LLM_API_KEY. "
+                    f"(ADC error: {adc_error}; gcloud fallback: {gcloud_exc})"
+                ) from gcloud_exc
 
 _RETRYABLE_ERRORS = (
     APIConnectionError,
@@ -92,9 +211,20 @@ class OllamaOpenAIClient:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._is_vertex_ai = is_vertex_ai_url(settings.llm_base_url)
+        self._vertex_token_provider: _VertexTokenProvider | None = (
+            _VertexTokenProvider()
+            if uses_vertex_adc(settings.llm_base_url, settings.llm_api_key)
+            else None
+        )
+        api_key_arg: Any = (
+            self._vertex_token_provider.get_token
+            if self._vertex_token_provider is not None
+            else settings.llm_api_key
+        )
         self.client = OpenAI(
             base_url=settings.llm_base_url,
-            api_key=settings.llm_api_key,
+            api_key=api_key_arg,
             timeout=settings.llm_timeout,
         )
         self._supports_json_schema = True
@@ -110,6 +240,9 @@ class OllamaOpenAIClient:
         """Detect whether the configured base URL is backed by an Ollama server supporting /api/chat."""
         if self._use_ollama_native is not None:
             return self._use_ollama_native
+        if self._is_vertex_ai:
+            self._use_ollama_native = False
+            return False
         root = self._ollama_root()
         with contextlib.suppress(Exception):
             resp = httpx.get(f"{root}/api/version", timeout=2.0)
@@ -122,7 +255,60 @@ class OllamaOpenAIClient:
         return False
 
     def check_health(self) -> tuple[bool, str]:
-        """Verify Ollama endpoint reachability and check whether the configured model exists."""
+        """Verify LLM endpoint reachability and check whether the configured model/auth is ready."""
+        if self._is_vertex_ai:
+            if self._vertex_token_provider is not None:
+                try:
+                    self._vertex_token_provider.get_token()
+                except Exception as exc:  # noqa: BLE001
+                    return False, f"Vertex AI auth failed for {self.settings.llm_base_url}: {exc}"
+
+            auth_mode = (
+                "GCP ADC auto-refresh" if self._vertex_token_provider is not None else "static token"
+            )
+            try:
+                models = self.client.models.list()
+                available = [m.id for m in models.data]
+                target = self.settings.llm_model
+                if not available or target in available:
+                    return (
+                        True,
+                        (
+                            f"Connected to Vertex AI {self.settings.llm_base_url} "
+                            f"(model '{target}', {auth_mode})"
+                        ),
+                    )
+            except APIStatusError as exc:
+                if exc.status_code in {401, 403}:
+                    return (
+                        False,
+                        (
+                            f"Vertex AI auth/permission error ({exc.status_code}) at "
+                            f"{self.settings.llm_base_url}: {exc.message}"
+                        ),
+                    )
+                if exc.status_code in {404, 405, 501}:
+                    return (
+                        True,
+                        (
+                            f"Vertex AI endpoint ready at {self.settings.llm_base_url} "
+                            f"(model '{self.settings.llm_model}', {auth_mode})"
+                        ),
+                    )
+                return (
+                    False,
+                    f"Vertex AI error ({exc.status_code}) at {self.settings.llm_base_url}: {exc}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return False, f"Cannot reach Vertex AI at {self.settings.llm_base_url}: {exc}"
+
+            return (
+                True,
+                (
+                    f"Vertex AI endpoint ready at {self.settings.llm_base_url} "
+                    f"(model '{self.settings.llm_model}', {auth_mode})"
+                ),
+            )
         try:
             models = self.client.models.list()
             available = [m.id for m in models.data]
