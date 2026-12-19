@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Comprehender Story Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">◈</span>
+      <div>
+        <h1>Comprehender Story Studio</h1>
+        <p id="healthBanner" class="muted small">Connecting to FalkorDB &amp; Story LLM...</p>
+      </div>
+    </div>
+    <div class="topbar-controls">
+      <select id="storySelect" class="input select-story">
+        <option value="">+ New Story Project</option>
+      </select>
+      <button id="btnNewStory" class="btn secondary">New Story</button>
+      <button id="btnReindex" class="btn ghost" title="Migrate legacy nodes and refresh search embeddings">Reindex DB</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="library">1. Library &amp; Story Basket</button>
+    <button class="tab" data-tab="brief">2. Story Brief &amp; Bible</button>
+    <button class="tab" data-tab="outline">3. Outline Architect</button>
+    <button class="tab" data-tab="desk">4. Writing Desk</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: LIBRARY & BASKET -->
+    <section id="tab-library" class="tab-panel active">
+      <div class="split-library">
+        <div class="library-browser">
+          <div class="filter-bar">
+            <input id="searchInput" class="input grow" type="search" placeholder="Search characters, traits, events, worlds, themes..." />
+            <select id="filterKind" class="input">
+              <option value="">All Kinds</option>
+              <option value="World">Worlds</option>
+              <option value="Character">Characters</option>
+              <option value="Event">Events</option>
+              <option value="Location">Locations</option>
+              <option value="Organization">Organizations</option>
+              <option value="WorldElement">World Elements</option>
+            </select>
+            <select id="filterWorld" class="input">
+              <option value="">All Worlds</option>
+            </select>
+            <select id="filterArchetype" class="input">
+              <option value="">All Archetypes</option>
+            </select>
+            <button id="btnSearch" class="btn primary">Search</button>
+          </div>
+          <div id="searchMeta" class="muted small mb-8"></div>
+          <div id="entityGrid" class="card-grid"></div>
+        </div>
+
+        <aside class="basket-panel">
+          <div class="panel-header">
+            <h2>Story Basket</h2>
+            <span id="basketCount" class="badge">0 items</span>
+          </div>
+
+          <div class="basket-section">
+            <h3>Primary World</h3>
+            <div id="basketPrimaryWorld" class="basket-list empty-hint">Click "+ Primary World" on any World card.</div>
+          </div>
+
+          <div class="basket-section">
+            <div class="row-between">
+              <h3>Picked Characters</h3>
+              <button id="btnAddOriginalChar" class="btn tiny ghost">+ Original</button>
+            </div>
+            <div id="basketCharacters" class="basket-list empty-hint">No characters picked yet.</div>
+          </div>
+
+          <div class="basket-section">
+            <h3>Picked Events</h3>
+            <div id="basketEvents" class="basket-list empty-hint">No events picked yet.</div>
+          </div>
+
+          <div class="basket-section">
+            <h3>Extra Locations &amp; Organizations</h3>
+            <div id="basketExtras" class="basket-list empty-hint">Optional — add from Library.</div>
+          </div>
+
+          <div class="basket-footer">
+            <button id="btnProceedToBrief" class="btn primary full">Configure Storyline &amp; Brief →</button>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 2: BRIEF & STORY BIBLE -->
+    <section id="tab-brief" class="tab-panel">
+      <div class="two-col">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Story Brief</h2>
+            <span id="briefSlugBadge" class="badge muted-badge">unsaved</span>
+          </div>
+
+          <div class="form-grid">
+            <label>
+              Title
+              <input id="briefTitle" class="input" placeholder="e.g., Ashes of the Clockwork Court" />
+            </label>
+            <label>
+              Format Template
+              <select id="briefFormat" class="input">
+                <option value="short_story">Short Story</option>
+                <option value="novel">Multi-Chapter Novel</option>
+                <option value="light_novel">Light Novel</option>
+                <option value="narration_script">Episodic Narration Script</option>
+              </select>
+            </label>
+            <label>
+              Remix Mode
+              <select id="briefRemix" class="input">
+                <option value="harmonized_adaptation">Harmonized Adaptation (adapt to primary World)</option>
+                <option value="portal_crossover">Portal Crossover (preserve origin worlds)</option>
+                <option value="faithful">Faithful to Primary World Canon</option>
+              </select>
+            </label>
+            <label>
+              Language
+              <select id="briefLang" class="input">
+                <option value="auto">Auto (match storyline)</option>
+                <option value="en">English</option>
+                <option value="ja">Japanese (日本語)</option>
+              </select>
+            </label>
+            <label>
+              Tone
+              <input id="briefTone" class="input" value="dramatic and immersive" />
+            </label>
+            <label>
+              POV
+              <select id="briefPov" class="input">
+                <option value="third_limited">Third Person Limited</option>
+                <option value="first_person">First Person</option>
+                <option value="omniscient">Third Person Omniscient</option>
+              </select>
+            </label>
+            <label>
+              Chapters
+              <input id="briefChapters" class="input" type="number" min="1" max="50" value="3" />
+            </label>
+            <label>
+              Scenes / Chapter
+              <input id="briefScenesPerChap" class="input" type="number" min="1" max="10" value="2" />
+            </label>
+            <label>
+              Target Words / Scene
+              <input id="briefWordsPerScene" class="input" type="number" min="250" max="5000" value="900" />
+            </label>
+          </div>
+
+          <label class="mt-12 block">
+            Your Storyline (Plot, Twists, Ending)
+            <textarea id="briefStoryline" class="input textarea" rows="6" placeholder="Describe the plot you want the agent to weave using your picked characters, events, and world..."></textarea>
+          </label>
+
+          <label class="mt-12 block">
+            Constraints (one per line, optional)
+            <textarea id="briefConstraints" class="input textarea" rows="3" placeholder="e.g., Keep the mentor alive until Chapter 3&#10;Focus on psychological tension over combat"></textarea>
+          </label>
+
+          <div class="btn-row mt-12">
+            <button id="btnSaveBrief" class="btn secondary">Save Brief</button>
+            <button id="btnHarmonize" class="btn primary">Stage 1: Harmonize Story Bible</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Stage 1: Story Bible</h2>
+            <div class="btn-row">
+              <button id="btnSaveBibleJson" class="btn tiny secondary">Save Bible Edits</button>
+              <button id="btnToOutline" class="btn tiny primary">Outline →</button>
+            </div>
+          </div>
+          <div id="biblePreview" class="bible-preview muted">
+            Save your Brief and click <strong>Harmonize Story Bible</strong> to adapt your picked cast, events, and world rules.
+          </div>
+          <details class="mt-12">
+            <summary class="muted small">Edit Raw Story Bible JSON</summary>
+            <textarea id="bibleJsonEditor" class="input textarea mono mt-8" rows="16"></textarea>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: OUTLINE ARCHITECT -->
+    <section id="tab-outline" class="tab-panel">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Stage 2: Interactive Plot &amp; Scene Architect</h2>
+            <p id="outlineLogline" class="muted small"></p>
+          </div>
+          <div class="btn-row">
+            <button id="btnGenerateOutline" class="btn primary">Generate Outline</button>
+            <button id="btnSaveOutlineJson" class="btn secondary">Save JSON Edits</button>
+            <button id="btnToDesk" class="btn primary">Open Writing Desk →</button>
+          </div>
+        </div>
+
+        <div class="feedback-bar mt-12">
+          <input id="outlineFeedback" class="input grow" placeholder="Ask the Architect to revise the outline (e.g., 'move the betrayal to Chapter 2 and add a quiet scene between A and B')..." />
+          <button id="btnReviseOutline" class="btn secondary">Revise Outline</button>
+        </div>
+
+        <div id="outlineChapters" class="chapters-list mt-16"></div>
+
+        <details class="mt-16">
+          <summary class="muted small">Edit Raw StoryOutline JSON</summary>
+          <textarea id="outlineJsonEditor" class="input textarea mono mt-8" rows="16"></textarea>
+        </details>
+      </div>
+    </section>
+
+    <!-- TAB 4: WRITING DESK -->
+    <section id="tab-desk" class="tab-panel">
+      <div class="desk-layout">
+        <aside class="desk-scenes panel">
+          <div class="panel-header">
+            <h3>Scenes</h3>
+          </div>
+          <div id="deskSceneList" class="scene-list"></div>
+          <hr class="sep" />
+          <div class="stack-8">
+            <button id="btnOpenInject" class="btn secondary full">+ Inject DB Entity Mid-Story</button>
+            <div class="btn-row">
+              <button id="btnExportMd" class="btn ghost grow">Export .md</button>
+              <button id="btnExportEpub" class="btn ghost grow">Export .epub</button>
+            </div>
+            <button id="btnPublishGraph" class="btn accent full">Publish Story to FalkorDB</button>
+          </div>
+        </aside>
+
+        <section class="desk-main panel">
+          <div class="panel-header">
+            <div>
+              <h2 id="activeSceneTitle">Select a Scene</h2>
+              <p id="activeSceneMeta" class="muted small"></p>
+            </div>
+            <div class="btn-row">
+              <button id="btnPredictBehavior" class="btn secondary">1. Behavior Forecast</button>
+              <button id="btnDraftScene" class="btn primary">2. Draft Scene (Stream)</button>
+              <button id="btnCritiqueScene" class="btn ghost">3. Critique</button>
+            </div>
+          </div>
+
+          <div id="behaviorBox" class="subpanel hidden">
+            <h3>Pre-Scene Character Behavior Forecast</h3>
+            <div id="behaviorContent"></div>
+          </div>
+
+          <div id="criticBox" class="subpanel hidden">
+            <div class="row-between">
+              <h3>Critic Report</h3>
+              <button id="btnApplyCritic" class="btn tiny primary">Revise Using Critic Fixes</button>
+            </div>
+            <div id="criticContent"></div>
+          </div>
+
+          <div class="prose-box mt-12">
+            <textarea id="sceneProse" class="input prose-editor" rows="20" placeholder="Drafted scene prose will stream here..."></textarea>
+          </div>
+
+          <div class="feedback-bar mt-12">
+            <input id="sceneReviseFeedback" class="input grow" placeholder="Give scene revision instructions (e.g., 'make dialogue sharper and emphasize her hesitation')..." />
+            <button id="btnReviseScene" class="btn secondary">Revise Scene</button>
+          </div>
+        </section>
+
+        <aside class="desk-state panel">
+          <div class="panel-header">
+            <h3>Live Continuity State</h3>
+          </div>
+          <div id="stateSidebar" class="state-sidebar muted small">
+            Draft scenes to see live character states, relationship shifts, and open plot threads tracked automatically.
+          </div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <!-- Entity Detail Modal -->
+  <div id="detailModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="panel-header">
+        <h2 id="modalTitle">Entity Detail</h2>
+        <button id="btnCloseModal" class="btn tiny ghost">✕</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Mid-Story Inject Modal -->
+  <div id="injectModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="panel-header">
+        <h2>Inject DB Entity Mid-Story</h2>
+        <button id="btnCloseInject" class="btn tiny ghost">✕</button>
+      </div>
+      <div class="stack-8 mt-12">
+        <label>
+          Entity Kind
+          <select id="injectLabel" class="input">
+            <option value="Character">Character</option>
+            <option value="Event">Event</option>
+            <option value="Location">Location</option>
+          </select>
+        </label>
+        <label>
+          Entity Name or ID from FalkorDB
+          <input id="injectRef" class="input" placeholder="e.g., Elizabeth Bennet or chr_..." />
+        </label>
+        <label>
+          How should it enter the story?
+          <textarea id="injectNote" class="input textarea" rows="3" placeholder="e.g., Arrives as a surprise envoy carrying forged letters"></textarea>
+        </label>
+        <button id="btnConfirmInject" class="btn primary">Harmonize &amp; Inject</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "comprehender"
+version = "0.1.0"
+description = "CLI document ingester and character/world comprehension agent backed by Gemma 4 and FalkorDB"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "beautifulsoup4>=4.12.3",
+    "ebooklib>=0.18",
+    "falkordb>=1.0.9",
+    "fastapi>=0.115.0",
+    "httpx>=0.27.2",
+    "openai>=1.55.0",
+    "pydantic>=2.9.2",
+    "pydantic-settings>=2.6.1",
+    "pymupdf>=1.24.10",
+    "pyyaml>=6.0.2",
+    "rapidfuzz>=3.10.0",
+    "rich>=13.9.4",
+    "tenacity>=9.0.0",
+    "trafilatura>=1.12.2",
+    "typer>=0.12.5",
+    "uvicorn[standard]>=0.32.0",
+    "yt-dlp[default]>=2025.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.3",
+    "ruff>=0.7.3",
+]
+whisper = [
+    "faster-whisper>=1.1.0",
+]
+
+[project.scripts]
+comprehender = "comprehender.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/comprehender"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
