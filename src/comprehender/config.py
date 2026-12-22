@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -69,6 +70,14 @@ class Settings(BaseSettings):
     stories_dir: Path = Field(default=Path("data/stories"))
     studio_host: str = Field(default="127.0.0.1")
     studio_port: int = Field(default=8765, ge=1, le=65535)
+
+    # Autonomous Storyteller Agent runtime settings
+    agent_tool_mode: Literal["auto", "native", "json"] = Field(default="auto")
+    agent_critic_min_score: int = Field(default=4, ge=1, le=5)
+    agent_max_revisions_per_scene: int = Field(default=2, ge=0, le=5)
+    agent_max_steps_per_run: int = Field(default=80, ge=5, le=500)
+    agent_tool_result_max_chars: int = Field(default=4000, ge=500, le=32000)
+    agent_db: Path = Field(default=Path("data/agent_runs.db"))
 
     @property
     def effective_password(self) -> str | None:

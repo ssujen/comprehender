@@ -12,12 +12,16 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
 
+from comprehender.agent.models import GateDecision, GateKind, RunBudget, RunConfig, TraceEvent
+from comprehender.agent.showrunner import StoryShowrunner
+from comprehender.agent.store import AgentRunStore
 from comprehender.batch import BatchIngestor, load_batch_manifest
 from comprehender.checkpoints import CheckpointStore
 from comprehender.config import Settings
 from comprehender.consolidator import Consolidator
 from comprehender.extractor import ExtractionPipeline
 from comprehender.graph import ENTITY_LABELS, FalkorGraphStore
+from comprehender.initializer import initialize_storage
 from comprehender.llm import OllamaOpenAIClient
 from comprehender.loaders import load_sources
 from comprehender.search import HybridSearchIndex
@@ -52,8 +56,13 @@ story_app = typer.Typer(
     help="Create, harmonize, outline, draft, revise, export, and publish stories from the Stories Database.",
     no_args_is_help=True,
 )
+agent_app = typer.Typer(
+    help="Run, monitor, approve, steer, and resume autonomous Storyteller Agent missions.",
+    no_args_is_help=True,
+)
 app.add_typer(summarize_app, name="summarize")
 app.add_typer(story_app, name="story")
+app.add_typer(agent_app, name="agent")
 
 console = Console()
 
@@ -130,6 +139,93 @@ def status(
                     str(row["status"]),
                 )
             console.print(cp_table)
+
+
+@app.command("init")
+def init_storage_cmd(
+    graph: str | None = typer.Option(None, "--graph", help="Override FalkorDB graph name."),
+    skip_falkordb: bool = typer.Option(
+        False, "--skip-falkordb", help="Initialize only local SQLite DBs and buffer directories."
+    ),
+    reindex: bool = typer.Option(
+        False, "--reindex", help="Rebuild local SQLite embeddings from FalkorDB after init."
+    ),
+    clear_cache: bool = typer.Option(
+        False, "--clear-cache", help="Clear temporary video/caption/frame files in watch_cache."
+    ),
+    reset_sqlite: bool = typer.Option(
+        False,
+        "--reset-sqlite",
+        help="Delete and recreate fresh empty SQLite DBs (checkpoints, embeddings, agent_runs).",
+    ),
+    reset_graph: bool = typer.Option(
+        False, "--reset-graph", help="Delete and recreate the FalkorDB graph + schema indexes."
+    ),
+    reset_stories: bool = typer.Option(
+        False, "--reset-stories", help="Delete all local Story Project workspaces under data/stories."
+    ),
+    reset_all: bool = typer.Option(
+        False,
+        "--reset-all",
+        help="Reset FalkorDB graph, all SQLite DBs, and watch_cache buffer (keeps data/stories).",
+    ),
+    check_llm: bool = typer.Option(
+        True, "--check-llm/--no-check-llm", help="Verify Ingestion & Storyteller LLM connectivity."
+    ),
+    yes: bool = typer.Option(
+        False, "-y", "--yes", help="Confirm destructive reset flags without interactive prompt."
+    ),
+) -> None:
+    """Initialize (or reset) FalkorDB indexes, SQLite databases, and local buffers for a host/VM."""
+    do_reset_graph = reset_graph or reset_all
+    do_reset_sqlite = reset_sqlite or reset_all
+    do_clear_cache = clear_cache or reset_all
+
+    destructive: list[str] = []
+    if do_reset_graph and not skip_falkordb:
+        destructive.append("FalkorDB graph")
+    if do_reset_sqlite:
+        destructive.append("SQLite DBs (checkpoints, embeddings, agent_runs)")
+    if reset_stories:
+        destructive.append("Story Projects directory (data/stories)")
+
+    if destructive and not yes:
+        confirmed = typer.confirm(
+            "This will permanently wipe: " + ", ".join(destructive) + ". Proceed?",
+            default=False,
+        )
+        if not confirmed:
+            console.print("[dim]Cancelled.[/dim]")
+            return
+
+    settings = _build_settings(graph_name=graph)
+    report = initialize_storage(
+        settings,
+        reset_graph=do_reset_graph,
+        reset_sqlite=do_reset_sqlite,
+        clear_cache=do_clear_cache,
+        reset_stories=reset_stories,
+        skip_falkordb=skip_falkordb,
+        reindex_embeddings=reindex,
+        check_llm=check_llm,
+    )
+
+    tbl = Table(title="Comprehender Storage & Service Initialization", show_header=True)
+    tbl.add_column("Component", style="bold")
+    tbl.add_column("Status")
+    tbl.add_column("Target", style="cyan")
+    tbl.add_column("Details")
+    styles = {
+        "ok": "[green]OK[/green]",
+        "skipped": "[yellow]SKIPPED[/yellow]",
+        "error": "[red]ERROR[/red]",
+    }
+    for step in report.steps:
+        tbl.add_row(step.component, styles.get(step.status, step.status), step.target, step.detail)
+    console.print(tbl)
+
+    if not report.ok:
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -1034,6 +1130,11 @@ def studio(
     no_browser: bool = typer.Option(False, "--no-browser", help="Do not auto-open the browser."),
 ) -> None:
     """Launch the local Comprehender Story Studio web UI (FastAPI)."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import threading
     import webbrowser
 
     import uvicorn
@@ -1054,8 +1155,25 @@ def studio(
             title="Starting Local Studio",
         )
     )
-    if not no_browser:
-        webbrowser.open(url)
+    has_gui = sys.platform != "linux" or bool(
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    )
+    if not no_browser and has_gui:
+        def _open_quietly() -> None:
+            opener = shutil.which("xdg-open") if sys.platform == "linux" else None
+            if opener:
+                subprocess.Popen(
+                    [opener, url],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            else:
+                webbrowser.open(url)
+
+        timer = threading.Timer(0.8, _open_quietly)
+        timer.daemon = True
+        timer.start()
     web_app = create_studio_app(settings)
     uvicorn.run(web_app, host=bind_host, port=bind_port)
 
@@ -1391,3 +1509,264 @@ def story_publish(
         f"(`{res['world_id']}`, origin=generated): {res['characters_published']} chars, "
         f"{res['events_published']} events, {res['locations_published']} locations."
     )
+
+
+# ---------------------------------------------------------------------------
+# Autonomous Agent CLI (`comprehender agent ...`)
+# ---------------------------------------------------------------------------
+
+
+def _make_showrunner(
+    *,
+    graph_name: str | None = None,
+    story_model: str | None = None,
+) -> tuple[StoryShowrunner, AgentRunStore]:
+    orch = _make_orchestrator(graph_name=graph_name, story_model=story_model)
+    cfg = orch.settings
+    run_store = AgentRunStore(cfg.agent_db, cfg.stories_dir)
+    search_idx = HybridSearchIndex(cfg.embedding_db, cfg.embedding_model)
+    return StoryShowrunner(orch, run_store, search_index=search_idx), run_store
+
+
+def _render_cli_agent_event(ev: TraceEvent) -> None:
+    d = ev.data
+    if ev.event == "prose_token":
+        console.print(str(d.get("text", "")), end="", markup=False)
+    elif ev.event == "phase_changed":
+        console.print(f"\n[bold cyan]=== Phase: {d.get('phase')} ===[/bold cyan]")
+    elif ev.event == "specialist_started":
+        console.print(f"[cyan]▶ Specialist: {ev.specialist}[/cyan] {d}")
+    elif ev.event == "thought":
+        console.print(f"[dim]  thought ({ev.specialist}): {str(d.get('text', ''))[:240]}[/dim]")
+    elif ev.event == "tool_call":
+        console.print(
+            f"[blue]  ↳ tool {d.get('tool')}[/blue] ({d.get('mode', 'auto')}): "
+            f"{json.dumps(d.get('arguments', {}), ensure_ascii=False)}"
+        )
+    elif ev.event == "tool_result":
+        tag = "[green]ok[/green]" if d.get("ok") else "[red]err[/red]"
+        snippet = d.get("preview", "") if d.get("ok") else d.get("error", "")
+        console.print(f"    {tag} {d.get('tool')}: {str(snippet)[:200]}")
+    elif ev.event == "critic_report":
+        console.print(
+            f"\n[yellow]★ Critic ({d.get('scene_id')}, attempt {d.get('attempt', 0)})[/yellow]: "
+            f"IC={d.get('in_character_score')}/5, "
+            f"World={d.get('world_consistency_score')}/5, "
+            f"Pacing={d.get('pacing_score')}/5"
+        )
+    elif ev.event == "scene_drafted":
+        console.print(
+            f"\n[green]✓ Drafted {d.get('scene_id')}[/green] (~{d.get('word_count', 0)} words)"
+        )
+    elif ev.event == "scene_revised":
+        console.print(
+            f"\n[green]✓ Revised {d.get('scene_id')}[/green] (rev {d.get('revision', 1)})"
+        )
+    elif ev.event == "budget_warning":
+        console.print(f"[yellow]⚠ {d.get('message', 'Budget warning')}[/yellow]")
+    elif ev.event == "story_exported":
+        console.print(f"[green]✓ Exported ({d.get('format')}):[/green] {d.get('path')}")
+    elif ev.event == "story_published":
+        console.print(
+            f"[green]✓ Published to FalkorDB:[/green] {d.get('world_name')} ({d.get('world_id')})"
+        )
+    elif ev.event == "run_completed":
+        console.print(f"\n[bold green]✓ Autonomous mission {d.get('run_id')} completed![/bold green]")
+    elif ev.event == "run_failed":
+        console.print(f"\n[bold red]✗ Mission failed:[/bold red] {d.get('error')}")
+
+
+@agent_app.command("run")
+def agent_run(
+    slug: str = typer.Argument(..., help="Story project slug (created via `story new` or Studio)."),
+    mode: Literal["supervised", "full_auto"] = typer.Option(
+        "supervised", "--mode", help="supervised (pause at approval gates) or full_auto."
+    ),
+    tool_mode: Literal["auto", "native", "json"] = typer.Option(
+        "auto", "--tool-mode", help="Tool calling protocol: auto, native, or json."
+    ),
+    goal: str = typer.Option("", "--goal", help="Optional mission goal override."),
+    critic_min: int = typer.Option(4, "--critic-min", min=1, max=5, help="Minimum Critic score target (1-5)."),
+    max_revisions: int = typer.Option(2, "--max-revisions", min=0, max=5, help="Max auto-revisions per scene."),
+    max_steps: int = typer.Option(80, "--max-steps", min=5, max=500, help="Hard step budget."),
+    export: Annotated[
+        list[str] | None,
+        typer.Option("--export", help="Export format(s): md, epub."),
+    ] = None,
+    publish: bool = typer.Option(False, "--publish/--no-publish", help="Also publish finished story to FalkorDB."),
+    research: bool = typer.Option(True, "--research/--no-research", help="Run LoreResearcher before Stage 1."),
+    interactive: bool = typer.Option(
+        True, "--interactive/--no-interactive", help="Prompt interactively at approval gates in supervised mode."
+    ),
+    model: str | None = typer.Option(None, "--model", help="Override Storyteller LLM model."),
+    graph: str | None = typer.Option(None, "--graph", help="Override FalkorDB graph name."),
+) -> None:
+    """Launch an autonomous Storyteller Agent mission for a Story Project."""
+    runner, _ = _make_showrunner(graph_name=graph, story_model=model)
+    gates: list[GateKind] = ["bible", "outline", "inject", "publish"]
+    clean_exports: list[Literal["md", "epub"]] = []
+    for fmt in export or ["md"]:
+        f_low = fmt.strip().lower()
+        if f_low not in {"md", "epub"}:
+            console.print(f"[red]Unsupported export format:[/red] {fmt} (use md or epub)")
+            raise typer.Exit(code=1)
+        if f_low not in clean_exports:
+            clean_exports.append(f_low)  # type: ignore[arg-type]
+    cfg = RunConfig(
+        mode=mode,
+        tool_mode=tool_mode,
+        gates=gates,
+        export_formats=clean_exports or ["md"],
+        allow_publish=publish,
+        run_research=research,
+        budget=RunBudget(
+            max_steps=max_steps,
+            max_revisions_per_scene=max_revisions,
+            critic_min_score=critic_min,
+        ),
+    )
+    try:
+        record = runner.start_run(slug, goal=goal, config=cfg)
+    except Exception as exc:
+        console.print(f"[red]Failed to start agent run:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[bold cyan]Started mission {record.run_id}[/bold cyan] for '{record.slug}' "
+        f"(mode={mode}, tool_mode={tool_mode})"
+    )
+
+    while True:
+        record = runner.step_until_pause_or_done(record.run_id, on_event=_render_cli_agent_event)
+        if record.status != "waiting_approval" or record.pending_gate is None:
+            break
+        gate = record.pending_gate
+        console.print(
+            Panel(
+                f"{gate.summary}\n\n{json.dumps(gate.artifact_preview, ensure_ascii=False, indent=2)[:1500]}",
+                title=f"Approval Gate: {gate.title} ({gate.gate_kind})",
+                border_style="yellow",
+            )
+        )
+        if not interactive:
+            console.print(
+                f"[yellow]Paused at gate '{gate.gate_kind}'. Resume later with:[/yellow]\n"
+                f"  comprehender agent resume {record.run_id} --action approve"
+            )
+            return
+
+        choice = typer.prompt("Decision [approve / steer / abort]", default="approve").strip().lower()
+        if choice not in {"approve", "steer", "abort"}:
+            choice = "approve"
+        fb = ""
+        if choice == "steer":
+            fb = typer.prompt("Steering feedback").strip()
+        record = runner.resolve_gate(
+            record.run_id,
+            GateDecision(action=choice, feedback=fb),  # type: ignore[arg-type]
+            on_event=_render_cli_agent_event,
+        )
+        if record.status in {"aborted", "completed", "failed"}:
+            break
+
+
+@agent_app.command("status")
+def agent_status(
+    run_id: str | None = typer.Argument(None, help="Optional specific run ID to inspect."),
+    slug: str | None = typer.Option(None, "--slug", help="Filter runs by story slug."),
+    limit: int = typer.Option(20, "--limit", min=1, max=100),
+) -> None:
+    """List recent autonomous agent runs or inspect one run in detail."""
+    cfg = Settings()
+    run_store = AgentRunStore(cfg.agent_db, cfg.stories_dir)
+    if run_id:
+        rec = run_store.get_run(run_id)
+        if rec is None:
+            console.print(f"[red]Run not found:[/red] {run_id}")
+            raise typer.Exit(code=1)
+        console.print(Panel(rec.model_dump_json(indent=2), title=f"Agent Run {rec.run_id}"))
+        return
+
+    runs = run_store.list_runs(slug=slug, limit=limit)
+    if not runs:
+        console.print("[dim]No autonomous agent runs recorded yet.[/dim]")
+        return
+    tbl = Table(title="Autonomous Agent Runs", show_header=True)
+    tbl.add_column("Run ID", style="cyan")
+    tbl.add_column("Story")
+    tbl.add_column("Mode")
+    tbl.add_column("Status", style="bold")
+    tbl.add_column("Phase")
+    tbl.add_column("Steps / Tools / Revs", justify="right")
+    for r in runs:
+        tbl.add_row(
+            r.run_id,
+            r.slug,
+            r.mode,
+            r.status,
+            r.current_phase,
+            f"{r.usage.steps_used} / {r.usage.tool_calls_used} / {r.usage.revisions_used}",
+        )
+    console.print(tbl)
+
+
+@agent_app.command("trace")
+def agent_trace(
+    run_id: str = typer.Argument(..., help="Agent run ID."),
+) -> None:
+    """Replay the persisted JSONL trace for an autonomous agent run."""
+    cfg = Settings()
+    run_store = AgentRunStore(cfg.agent_db, cfg.stories_dir)
+    rec = run_store.get_run(run_id)
+    if rec is None:
+        console.print(f"[red]Run not found:[/red] {run_id}")
+        raise typer.Exit(code=1)
+    events = run_store.read_trace(rec.slug, run_id)
+    for ev in events:
+        if ev.event == "prose_token":
+            continue
+        _render_cli_agent_event(ev)
+
+
+@agent_app.command("resume")
+def agent_resume(
+    run_id: str = typer.Argument(..., help="Agent run ID to resume."),
+    action: Literal["approve", "steer", "abort"] = typer.Option(
+        "approve", "--action", help="Gate decision if run is waiting_approval."
+    ),
+    feedback: str = typer.Option("", "--feedback", help="Steering feedback when --action steer."),
+    model: str | None = typer.Option(None, "--model"),
+    graph: str | None = typer.Option(None, "--graph"),
+) -> None:
+    """Resolve a pending approval gate or resume a paused/failed autonomous run."""
+    runner, run_store = _make_showrunner(graph_name=graph, story_model=model)
+    rec = run_store.get_run(run_id)
+    if rec is None:
+        console.print(f"[red]Run not found:[/red] {run_id}")
+        raise typer.Exit(code=1)
+    if rec.status == "waiting_approval":
+        rec = runner.resolve_gate(
+            run_id,
+            GateDecision(action=action, feedback=feedback),
+            on_event=_render_cli_agent_event,
+        )
+        if rec.status != "running":
+            return
+    runner.step_until_pause_or_done(run_id, on_event=_render_cli_agent_event)
+
+
+@agent_app.command("abort")
+def agent_abort(
+    run_id: str = typer.Argument(..., help="Agent run ID to abort."),
+) -> None:
+    """Mark an autonomous agent run as aborted."""
+    cfg = Settings()
+    run_store = AgentRunStore(cfg.agent_db, cfg.stories_dir)
+    rec = run_store.get_run(run_id)
+    if rec is None:
+        console.print(f"[red]Run not found:[/red] {run_id}")
+        raise typer.Exit(code=1)
+    rec.status = "aborted"
+    rec.pending_gate = None
+    run_store.save_run(rec)
+    console.print(f"[yellow]Aborted run {run_id}.[/yellow]")

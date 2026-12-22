@@ -74,6 +74,30 @@ class FakeStoryGraph:
             return {"id": "wrl_cloudspire", "name": "Cloudspire", "origin": "ingested"}
         return None
 
+    def get_world_snapshot(
+        self,
+        source_id: str | None = None,
+        *,
+        world_id: str | None = None,
+    ) -> dict[str, Any]:
+        if world_id == "wrl_cloudspire" or (source_id is None and world_id is None):
+            return {
+                "world": {
+                    "id": "wrl_cloudspire",
+                    "name": "Cloudspire",
+                    "genre": "sky-fantasy",
+                    "tone": "tense",
+                    "summary": "Floating harbor ruled by the Aether Guild.",
+                    "magic_or_tech_rules": ["Aether fuel requires guild seals."],
+                    "core_conflicts": ["Smugglers vs. the Aether Guild"],
+                },
+                "characters": [{"id": "chr_elena", "name": "Captain Elena Vance", "summary": "Skyship smuggler."}],
+                "events": [{"id": "evt_blockade", "name": "The Aether Blockade", "stakes": "Starvation of lower wards"}],
+                "locations": [{"id": "loc_port", "name": "Cloudspire Port", "atmosphere": "Wind-whipped docks"}],
+                "organizations": [{"id": "org_guild", "name": "Aether Guild", "org_type": "cartel"}],
+            }
+        return {"world": None, "characters": [], "events": [], "locations": [], "organizations": []}
+
     def find_entity_id(self, label: str, name_or_id: str) -> str | None:
         if label == "Character" and "elena" in name_or_id.lower():
             return "chr_elena"

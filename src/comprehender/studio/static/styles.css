@@ -306,3 +306,88 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color:
 .mt-16 { margin-top: 16px; }
 .mb-8 { margin-bottom: 8px; }
 .sep { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+
+/* Tab 5: Autonomous Agent Mission Console */
+.agent-layout {
+  display: grid;
+  grid-template-columns: 330px 1fr;
+  gap: 16px;
+  align-items: start;
+}
+.check-row {
+  display: flex;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+.gate-checks {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.budget-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-top: 8px;
+}
+.gate-banner {
+  background: rgba(108, 140, 255, 0.1);
+  border: 1px solid var(--primary);
+  border-radius: var(--radius);
+  padding: 14px;
+}
+.gate-preview {
+  white-space: pre-wrap;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  font-size: 12px;
+  max-height: 220px;
+  overflow-y: auto;
+  margin: 0;
+}
+.timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 620px;
+  overflow-y: auto;
+}
+.trace-item {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 12px;
+  font-size: 12px;
+}
+.trace-item.trace-tool { border-left-color: var(--primary); }
+.trace-item.trace-critic { border-left-color: #f59e0b; }
+.trace-item.trace-success { border-left-color: #22c55e; }
+.trace-item.trace-warn { border-left-color: #ef4444; }
+.trace-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.trace-body {
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}

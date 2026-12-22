@@ -12,6 +12,10 @@ const state = {
   lastCritic: null,
   worlds: [],
   searchHits: [],
+  activeRunId: null,
+  activeRun: null,
+  agentEventSource: null,
+  agentLastSeq: 0,
 };
 
 function createEmptyBrief() {
@@ -115,6 +119,9 @@ function switchTab(tabName) {
   document.querySelectorAll(".tab-panel").forEach((p) =>
     p.classList.toggle("active", p.id === `tab-${tabName}`)
   );
+  if (tabName === "agent") {
+    refreshAgentRuns();
+  }
 }
 
 document.querySelectorAll(".tab").forEach((btn) => {
@@ -897,6 +904,343 @@ $("btnPublishGraph").addEventListener("click", async () => {
     toast(`Publish failed: ${err.message}`);
   } finally {
     btn.disabled = false;
+  }
+});
+
+// ---------------- Tab 5: Autonomous Agent Mission Console ----------------
+
+function closeAgentStream() {
+  if (state.agentEventSource) {
+    state.agentEventSource.close();
+    state.agentEventSource = null;
+  }
+}
+
+function updateAgentControls(run) {
+  state.activeRun = run || null;
+  $("agentStoryBadge").textContent = state.currentSlug || "no story";
+  if (!run) {
+    $("agentBudgetBar").classList.add("hidden");
+    $("agentGateBanner").classList.add("hidden");
+    $("btnPauseRun").disabled = true;
+    $("btnResumeRun").disabled = true;
+    $("btnAbortRun").disabled = true;
+    return;
+  }
+
+  $("agentRunTitle").textContent = `Mission ${run.run_id} (${run.slug})`;
+  $("agentRunMeta").textContent = `Mode: ${run.mode} · Tool protocol: ${run.config?.tool_mode || "auto"} · Goal: ${run.goal || "(from brief)"}`;
+  $("agentBudgetBar").classList.remove("hidden");
+  $("meterStatus").textContent = run.status;
+  $("meterPhase").textContent = `phase: ${run.current_phase}${run.current_scene_id ? ` (${run.current_scene_id})` : ""}`;
+  const u = run.usage || {};
+  const b = run.config?.budget || {};
+  $("meterUsage").textContent =
+    `Steps: ${u.steps_used || 0}/${b.max_steps || 80} · Tools: ${u.tool_calls_used || 0} · Revisions: ${u.revisions_used || 0} · Scenes: ${u.scenes_drafted || 0}`;
+
+  const isRunning = run.status === "running";
+  const isResumable = run.status === "paused" || run.status === "failed";
+  const isTerminal = run.status === "completed" || run.status === "aborted";
+  $("btnPauseRun").disabled = !isRunning;
+  $("btnResumeRun").disabled = !isResumable;
+  $("btnAbortRun").disabled = isTerminal;
+
+  if (run.status === "waiting_approval" && run.pending_gate) {
+    const g = run.pending_gate;
+    $("agentGateBanner").classList.remove("hidden");
+    $("gateTitle").textContent = g.title || "Approval Required";
+    $("gateKindBadge").textContent = g.gate_kind || "gate";
+    $("gateSummary").textContent = g.summary || "";
+    $("gatePreview").textContent = JSON.stringify(g.artifact_preview || {}, null, 2);
+  } else {
+    $("agentGateBanner").classList.add("hidden");
+  }
+}
+
+function appendTraceCard(ev) {
+  if (!ev || ev.event === "heartbeat") return;
+  if (ev.event === "prose_token") {
+    const wrap = $("agentLiveProseWrap");
+    wrap.classList.remove("hidden");
+    const sc = ev.data?.scene_id || "";
+    const rev = ev.data?.revision ? ` (rev ${ev.data.revision})` : "";
+    const header = `Live Stream: ${sc}${rev}`;
+    if ($("agentLiveProseTitle").textContent !== header) {
+      $("agentLiveProseTitle").textContent = header;
+      $("agentLiveProse").value = "";
+    }
+    $("agentLiveProse").value += ev.data?.text || "";
+    $("agentLiveProse").scrollTop = $("agentLiveProse").scrollHeight;
+    return;
+  }
+
+  let cls = "trace-item";
+  let title = `${ev.event}`;
+  let body = "";
+  const d = ev.data || {};
+
+  if (ev.event === "tool_call") {
+    cls += " trace-tool";
+    title = `Tool Call → ${d.tool} (${d.mode || "auto"})`;
+    body = JSON.stringify(d.arguments || {}, null, 2);
+  } else if (ev.event === "tool_result") {
+    cls += d.ok ? " trace-tool" : " trace-warn";
+    title = `Tool Result ← ${d.tool} (${d.ok ? "ok" : "error"})`;
+    body = d.ok ? (d.preview || "") : (d.error || "failed");
+  } else if (ev.event === "thought") {
+    title = `Thought (${ev.specialist})`;
+    body = d.text || "";
+  } else if (ev.event === "critic_report") {
+    cls += " trace-critic";
+    title = `Critic (${d.scene_id}, attempt ${d.attempt ?? 0}) — IC: ${d.in_character_score}/5 · World: ${d.world_consistency_score}/5 · Pacing: ${d.pacing_score}/5`;
+    const issues = (d.issues || []).map((i) => `• ${i}`).join("\n");
+    body = issues || "No issues flagged.";
+  } else if (ev.event === "gate_waiting") {
+    cls += " trace-critic";
+    title = `Paused at Gate: ${d.title || d.gate_kind}`;
+    body = d.summary || "";
+  } else if (ev.event === "run_completed" || ev.event === "story_exported" || ev.event === "story_published") {
+    cls += " trace-success";
+    title = ev.event;
+    body = JSON.stringify(d, null, 2);
+  } else if (ev.event === "run_failed" || ev.event === "budget_warning" || ev.event === "run_aborted") {
+    cls += " trace-warn";
+    title = ev.event;
+    body = d.error || d.message || d.reason || JSON.stringify(d);
+  } else {
+    title = `${ev.event} [${ev.phase}]`;
+    body = Object.keys(d).length ? JSON.stringify(d) : "";
+  }
+
+  const item = document.createElement("div");
+  item.className = cls;
+  item.innerHTML = `
+    <div class="trace-head">
+      <strong>#${ev.seq || "-"} ${escapeHtml(title)}</strong>
+      <span class="muted">${escapeHtml(ev.specialist || "showrunner")}</span>
+    </div>
+    ${body ? `<div class="trace-body">${escapeHtml(body)}</div>` : ""}
+  `;
+  const timeline = $("agentTimeline");
+  timeline.appendChild(item);
+  timeline.scrollTop = timeline.scrollHeight;
+}
+
+async function refreshAgentRuns() {
+  $("agentStoryBadge").textContent = state.currentSlug || "no story";
+  try {
+    const q = state.currentSlug ? `?slug=${encodeURIComponent(state.currentSlug)}` : "";
+    const data = await api(`/api/agent/runs${q}`);
+    const runs = data.runs || [];
+    $("agentRunsList").innerHTML = runs.length
+      ? runs.map((r) => `
+        <button class="scene-nav-btn ${r.run_id === state.activeRunId ? "active" : ""}" onclick="selectAgentRun('${escapeHtml(r.run_id)}')">
+          <div><strong>${escapeHtml(r.run_id)}</strong></div>
+          <div class="small muted">${escapeHtml(r.status)} · ${escapeHtml(r.current_phase)} (${escapeHtml(r.slug)})</div>
+        </button>
+      `).join("")
+      : `<div class="muted small">No runs yet.</div>`;
+  } catch (err) {
+    toast(`Failed loading runs: ${err.message}`);
+  }
+}
+
+async function syncProjectAfterAgentUpdate(slug) {
+  if (!slug || slug !== state.currentSlug) return;
+  try {
+    const proj = await api(`/api/stories/${encodeURIComponent(slug)}`);
+    state.brief = proj.brief;
+    state.bible = proj.bible;
+    state.outline = proj.outline;
+    state.storyState = proj.state;
+    state.scenes = proj.scenes || {};
+    state.behaviors = proj.behaviors || {};
+    renderBible();
+    renderOutline();
+    renderDeskScenes();
+    renderStoryState();
+  } catch (_) {}
+}
+
+function connectAgentStream(runId, afterSeq = 0) {
+  closeAgentStream();
+  const es = new EventSource(`/api/agent/runs/${encodeURIComponent(runId)}/stream?after_seq=${afterSeq}`);
+  state.agentEventSource = es;
+
+  const handleTrace = (e) => {
+    let payload = {};
+    try { payload = JSON.parse(e.data); } catch (_) {}
+    if (payload.seq && payload.seq <= state.agentLastSeq) return;
+    if (payload.seq) state.agentLastSeq = payload.seq;
+    appendTraceCard(payload);
+  };
+
+  [
+    "run_started", "phase_changed", "specialist_started", "thought", "protocol_fallback",
+    "tool_call", "tool_result", "research_completed", "bible_ready", "outline_ready",
+    "behavior_forecast", "prose_token", "scene_drafted", "scene_revised", "critic_report",
+    "gate_waiting", "gate_resolved", "budget_warning", "story_exported", "story_published",
+    "run_paused", "run_aborted", "run_completed", "run_failed",
+  ].forEach((evName) => es.addEventListener(evName, handleTrace));
+
+  es.addEventListener("run_snapshot", async (e) => {
+    let snap = null;
+    try { snap = JSON.parse(e.data); } catch (_) {}
+    if (snap) {
+      updateAgentControls(snap);
+      await syncProjectAfterAgentUpdate(snap.slug);
+      await refreshAgentRuns();
+    }
+    closeAgentStream();
+  });
+
+  es.onerror = async () => {
+    closeAgentStream();
+    if (state.activeRunId === runId) {
+      try {
+        const res = await api(`/api/agent/runs/${encodeURIComponent(runId)}`);
+        updateAgentControls(res.run);
+        await refreshAgentRuns();
+      } catch (_) {}
+    }
+  };
+}
+
+window.selectAgentRun = async (runId) => {
+  closeAgentStream();
+  state.activeRunId = runId;
+  state.agentLastSeq = 0;
+  $("agentTimeline").innerHTML = "";
+  $("agentLiveProseWrap").classList.add("hidden");
+  $("agentLiveProse").value = "";
+  try {
+    const res = await api(`/api/agent/runs/${encodeURIComponent(runId)}`);
+    updateAgentControls(res.run);
+    (res.trace || []).forEach((ev) => {
+      state.agentLastSeq = Math.max(state.agentLastSeq, ev.seq || 0);
+      appendTraceCard(ev);
+    });
+    if (res.run.status === "running") {
+      connectAgentStream(runId, state.agentLastSeq);
+    }
+    await refreshAgentRuns();
+  } catch (err) {
+    toast(`Failed loading run: ${err.message}`);
+  }
+};
+
+$("btnLaunchMission").addEventListener("click", async () => {
+  if (!state.currentSlug) {
+    toast("Save or select a Story Project in Tab 2 first.");
+    return;
+  }
+  const gates = [];
+  if ($("gateBible").checked) gates.push("bible");
+  if ($("gateOutline").checked) gates.push("outline");
+  if ($("gateInject").checked) gates.push("inject");
+  if ($("gatePublish").checked) gates.push("publish");
+
+  const exportFormats = ["md"];
+  if ($("agentExportEpub").checked) exportFormats.push("epub");
+
+  const btn = $("btnLaunchMission");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/agent/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        slug: state.currentSlug,
+        goal: $("agentGoal").value.trim(),
+        mode: $("agentMode").value,
+        tool_mode: $("agentToolMode").value,
+        gates,
+        export_formats: exportFormats,
+        allow_publish: $("agentAllowPublish").checked,
+        run_research: $("agentRunResearch").checked,
+        critic_min_score: Number($("agentCriticMin").value || 4),
+        max_revisions_per_scene: Number($("agentMaxRev").value || 2),
+        max_steps: Number($("agentMaxSteps").value || 80),
+      }),
+    });
+    state.activeRunId = res.run.run_id;
+    state.agentLastSeq = 0;
+    $("agentTimeline").innerHTML = "";
+    $("agentLiveProseWrap").classList.add("hidden");
+    $("agentLiveProse").value = "";
+    updateAgentControls(res.run);
+    connectAgentStream(res.run.run_id, 0);
+    await refreshAgentRuns();
+    toast(`Launched autonomous mission ${res.run.run_id}`);
+  } catch (err) {
+    toast(`Launch failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+async function sendGateDecision(action) {
+  if (!state.activeRunId) return;
+  const feedback = $("gateFeedback").value.trim();
+  if (action === "steer" && !feedback) {
+    toast("Enter steering feedback before clicking Steer.");
+    return;
+  }
+  try {
+    const res = await api(`/api/agent/runs/${encodeURIComponent(state.activeRunId)}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ action, feedback }),
+    });
+    $("gateFeedback").value = "";
+    updateAgentControls(res.run);
+    await syncProjectAfterAgentUpdate(res.run.slug);
+    if (res.run.status === "running") {
+      connectAgentStream(res.run.run_id, state.agentLastSeq);
+    }
+    await refreshAgentRuns();
+    toast(`Gate ${action} applied.`);
+  } catch (err) {
+    toast(`Gate decision failed: ${err.message}`);
+  }
+}
+
+$("btnGateApprove").addEventListener("click", () => sendGateDecision("approve"));
+$("btnGateSteer").addEventListener("click", () => sendGateDecision("steer"));
+$("btnGateAbort").addEventListener("click", () => sendGateDecision("abort"));
+$("btnRefreshRuns").addEventListener("click", refreshAgentRuns);
+
+$("btnPauseRun").addEventListener("click", async () => {
+  if (!state.activeRunId) return;
+  try {
+    const res = await api(`/api/agent/runs/${encodeURIComponent(state.activeRunId)}/pause`, { method: "POST" });
+    updateAgentControls(res.run);
+    toast("Pause requested.");
+  } catch (err) {
+    toast(`Pause failed: ${err.message}`);
+  }
+});
+
+$("btnResumeRun").addEventListener("click", async () => {
+  if (!state.activeRunId) return;
+  try {
+    const res = await api(`/api/agent/runs/${encodeURIComponent(state.activeRunId)}/resume`, { method: "POST" });
+    updateAgentControls(res.run);
+    connectAgentStream(res.run.run_id, state.agentLastSeq);
+    toast("Mission resumed.");
+  } catch (err) {
+    toast(`Resume failed: ${err.message}`);
+  }
+});
+
+$("btnAbortRun").addEventListener("click", async () => {
+  if (!state.activeRunId) return;
+  try {
+    const res = await api(`/api/agent/runs/${encodeURIComponent(state.activeRunId)}/abort`, { method: "POST" });
+    updateAgentControls(res.run);
+    closeAgentStream();
+    await refreshAgentRuns();
+    toast("Mission aborted.");
+  } catch (err) {
+    toast(`Abort failed: ${err.message}`);
   }
 });
 

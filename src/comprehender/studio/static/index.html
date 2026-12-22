@@ -29,6 +29,7 @@
     <button class="tab" data-tab="brief">2. Story Brief &amp; Bible</button>
     <button class="tab" data-tab="outline">3. Outline Architect</button>
     <button class="tab" data-tab="desk">4. Writing Desk</button>
+    <button class="tab" data-tab="agent">5. Agent Mission Console</button>
   </nav>
 
   <main class="container">
@@ -287,6 +288,124 @@
             Draft scenes to see live character states, relationship shifts, and open plot threads tracked automatically.
           </div>
         </aside>
+      </div>
+    </section>
+
+    <!-- TAB 5: AUTONOMOUS AGENT MISSION CONSOLE -->
+    <section id="tab-agent" class="tab-panel">
+      <div class="agent-layout">
+        <aside class="panel">
+          <div class="panel-header">
+            <h2>Mission Setup</h2>
+            <span id="agentStoryBadge" class="badge muted-badge">no story</span>
+          </div>
+
+          <div class="stack-8">
+            <label>
+              Autonomy Mode
+              <select id="agentMode" class="input">
+                <option value="supervised">Supervised (pause at approval gates)</option>
+                <option value="full_auto">Full Auto (unattended within budget)</option>
+              </select>
+            </label>
+            <label>
+              Tool-Calling Protocol
+              <select id="agentToolMode" class="input">
+                <option value="auto">Auto (native tools → JSON fallback)</option>
+                <option value="json">JSON Action Envelope (best for small local models)</option>
+                <option value="native">Native OpenAI Tools Only</option>
+              </select>
+            </label>
+
+            <div class="gate-checks">
+              <div class="small muted mb-8">Approval Gates (Supervised Mode):</div>
+              <label class="check-row"><input id="gateBible" type="checkbox" checked /> Story Bible Gate</label>
+              <label class="check-row"><input id="gateOutline" type="checkbox" checked /> Outline Gate</label>
+              <label class="check-row"><input id="gateInject" type="checkbox" checked /> Mid-Story Injection Gate</label>
+              <label class="check-row"><input id="gatePublish" type="checkbox" checked /> Publish to FalkorDB Gate</label>
+            </div>
+
+            <div class="form-grid">
+              <label>
+                Critic Min (1–5)
+                <input id="agentCriticMin" class="input" type="number" min="1" max="5" value="4" />
+              </label>
+              <label>
+                Max Rev / Scene
+                <input id="agentMaxRev" class="input" type="number" min="0" max="5" value="2" />
+              </label>
+              <label>
+                Max Steps
+                <input id="agentMaxSteps" class="input" type="number" min="5" max="500" value="80" />
+              </label>
+            </div>
+
+            <label class="check-row"><input id="agentRunResearch" type="checkbox" checked /> Run Lore Researcher (FalkorDB discovery)</label>
+            <label class="check-row"><input id="agentExportEpub" type="checkbox" /> Also export EPUB (.epub)</label>
+            <label class="check-row"><input id="agentAllowPublish" type="checkbox" /> Publish finished story to FalkorDB</label>
+
+            <label>
+              Mission Goal Override (optional)
+              <textarea id="agentGoal" class="input textarea" rows="3" placeholder="Defaults to your Story Brief storyline..."></textarea>
+            </label>
+
+            <button id="btnLaunchMission" class="btn primary full">Launch Autonomous Mission</button>
+          </div>
+
+          <hr class="sep" />
+          <div class="panel-header">
+            <h3>Mission History</h3>
+            <button id="btnRefreshRuns" class="btn tiny ghost">Refresh</button>
+          </div>
+          <div id="agentRunsList" class="scene-list small muted">No runs yet.</div>
+        </aside>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 id="agentRunTitle">Showrunner Activity Console</h2>
+              <p id="agentRunMeta" class="muted small">Save a Story Brief in Tab 2, then launch an autonomous mission to watch specialist tool calls, drafts, and Critic self-revisions live.</p>
+            </div>
+            <div class="btn-row">
+              <button id="btnPauseRun" class="btn tiny secondary" disabled>Pause</button>
+              <button id="btnResumeRun" class="btn tiny primary" disabled>Resume</button>
+              <button id="btnAbortRun" class="btn tiny ghost" disabled>Abort</button>
+            </div>
+          </div>
+
+          <div id="agentBudgetBar" class="budget-bar hidden">
+            <span class="badge" id="meterStatus">idle</span>
+            <span class="badge muted-badge" id="meterPhase">phase: -</span>
+            <span class="small muted" id="meterUsage">Steps: 0 · Tools: 0 · Revisions: 0 · Scenes: 0</span>
+          </div>
+
+          <!-- Inline Approval Gate Banner -->
+          <div id="agentGateBanner" class="gate-banner hidden mt-12">
+            <div class="panel-header">
+              <h3 id="gateTitle">Approval Required</h3>
+              <span id="gateKindBadge" class="badge">gate</span>
+            </div>
+            <p id="gateSummary" class="small mt-8"></p>
+            <pre id="gatePreview" class="gate-preview mt-8"></pre>
+            <div class="feedback-bar mt-12">
+              <input id="gateFeedback" class="input grow" placeholder="Optional steering feedback (e.g. 'Make Vespera colder and move the betrayal to Ch 2')..." />
+              <button id="btnGateSteer" class="btn secondary">Steer</button>
+              <button id="btnGateApprove" class="btn primary">Approve &amp; Continue</button>
+              <button id="btnGateAbort" class="btn ghost">Abort</button>
+            </div>
+          </div>
+
+          <!-- Live Prose Stream Box -->
+          <div id="agentLiveProseWrap" class="subpanel hidden mt-12">
+            <div class="row-between">
+              <h3 id="agentLiveProseTitle">Live Scene Stream</h3>
+            </div>
+            <textarea id="agentLiveProse" class="input prose-editor mt-8" rows="10" readonly></textarea>
+          </div>
+
+          <!-- Chronological Specialist & Tool Timeline -->
+          <div id="agentTimeline" class="timeline mt-12"></div>
+        </section>
       </div>
     </section>
   </main>

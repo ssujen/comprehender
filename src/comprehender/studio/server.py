@@ -12,6 +12,9 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from comprehender.agent.models import GateDecision, GateKind, RunBudget, RunConfig
+from comprehender.agent.showrunner import AgentRunManager, StoryShowrunner
+from comprehender.agent.store import AgentRunStore
 from comprehender.config import Settings
 from comprehender.graph import FalkorGraphStore
 from comprehender.llm import OllamaOpenAIClient, StoryLLM
@@ -36,6 +39,21 @@ class PublishStoryRequest(BaseModel):
     world_name: str | None = None
 
 
+class StartAgentRunRequest(BaseModel):
+    slug: str = Field(min_length=1)
+    goal: str = ""
+    mode: Literal["supervised", "full_auto"] = "supervised"
+    tool_mode: Literal["auto", "native", "json"] = "auto"
+    gates: list[GateKind] = Field(default_factory=lambda: ["bible", "outline", "inject", "publish"])
+    export_formats: list[Literal["md", "epub"]] = Field(default_factory=lambda: ["md"])
+    allow_publish: bool = False
+    publish_world_name: str | None = None
+    run_research: bool = True
+    critic_min_score: int = Field(default=4, ge=1, le=5)
+    max_revisions_per_scene: int = Field(default=2, ge=0, le=5)
+    max_steps: int = Field(default=80, ge=5, le=500)
+
+
 def _sse_stream(events: Iterator[dict[str, Any]]) -> Iterator[str]:
     try:
         for item in events:
@@ -54,6 +72,7 @@ def create_studio_app(
     story_llm: StoryLLM | None = None,
     embed_llm: Any | None = None,
     store: StoryProjectStore | None = None,
+    run_store: AgentRunStore | None = None,
 ) -> FastAPI:
     """Create the FastAPI app for `comprehender studio` with injectable dependencies."""
     cfg = settings or Settings()
@@ -67,6 +86,9 @@ def create_studio_app(
         story_llm=story_llm,
         store=proj_store,
     )
+    agent_store = run_store or AgentRunStore(cfg.agent_db, cfg.stories_dir)
+    showrunner = StoryShowrunner(orchestrator, agent_store, search_index=search_index)
+    agent_manager = AgentRunManager(showrunner)
 
     app = FastAPI(title="Comprehender Story Studio", version="0.2.0")
 
@@ -342,5 +364,101 @@ def create_studio_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # -----------------------------------------------------------------------
+    # Autonomous Agent Mission Endpoints (Phase 1 Showrunner + Specialists)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/agent/runs")
+    def api_list_agent_runs(
+        slug: str | None = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=200),
+    ) -> dict[str, Any]:
+        runs = agent_store.list_runs(slug=slug, limit=limit)
+        return {"runs": [r.model_dump() for r in runs]}
+
+    @app.post("/api/agent/runs")
+    def api_start_agent_run(req: StartAgentRunRequest) -> dict[str, Any]:
+        try:
+            run_cfg = RunConfig(
+                mode=req.mode,
+                tool_mode=req.tool_mode,
+                gates=req.gates,
+                export_formats=req.export_formats,
+                allow_publish=req.allow_publish,
+                publish_world_name=req.publish_world_name,
+                run_research=req.run_research,
+                budget=RunBudget(
+                    max_steps=req.max_steps,
+                    max_revisions_per_scene=req.max_revisions_per_scene,
+                    critic_min_score=req.critic_min_score,
+                    tool_result_max_chars=cfg.agent_tool_result_max_chars,
+                ),
+            )
+            record = agent_manager.launch(req.slug, goal=req.goal, config=run_cfg)
+            return {"run": record.model_dump()}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/agent/runs/{run_id}")
+    def api_get_agent_run(run_id: str) -> dict[str, Any]:
+        record = agent_store.get_run(run_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Agent run not found: {run_id}")
+        trace = agent_store.read_trace(record.slug, run_id)
+        return {
+            "run": record.model_dump(),
+            "trace": [ev.model_dump() for ev in trace],
+        }
+
+    @app.get("/api/agent/runs/{run_id}/stream")
+    def api_stream_agent_run(
+        run_id: str,
+        after_seq: int = Query(default=0, ge=0),
+    ) -> StreamingResponse:
+        if agent_store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail=f"Agent run not found: {run_id}")
+        return StreamingResponse(
+            _sse_stream(agent_manager.iter_sse_events(run_id, after_seq=after_seq)),
+            media_type="text/event-stream",
+        )
+
+    @app.post("/api/agent/runs/{run_id}/decision")
+    def api_decide_agent_gate(run_id: str, decision: GateDecision) -> dict[str, Any]:
+        try:
+            record = agent_manager.decide(run_id, decision)
+            return {"run": record.model_dump()}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/agent/runs/{run_id}/pause")
+    def api_pause_agent_run(run_id: str) -> dict[str, Any]:
+        try:
+            record = agent_manager.pause(run_id)
+            return {"run": record.model_dump()}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/agent/runs/{run_id}/resume")
+    def api_resume_agent_run(run_id: str) -> dict[str, Any]:
+        try:
+            record = agent_manager.resume(run_id)
+            return {"run": record.model_dump()}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/agent/runs/{run_id}/abort")
+    def api_abort_agent_run(run_id: str) -> dict[str, Any]:
+        try:
+            record = agent_manager.abort(run_id)
+            return {"run": record.model_dump()}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return app

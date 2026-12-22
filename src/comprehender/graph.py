@@ -118,6 +118,19 @@ class FalkorGraphStore:
             with contextlib.suppress(Exception):
                 self._query(stmt)
 
+    def reset_graph(self) -> bool:
+        """Delete the target graph if it exists and recreate schema indexes cleanly."""
+        deleted = False
+        try:
+            self.graph.delete()
+            deleted = True
+        except Exception:  # noqa: BLE001
+            # Graph may not exist yet; proceed to initialize fresh graph + indexes
+            deleted = False
+        self._graph = None
+        self.ensure_indexes()
+        return deleted
+
     def get_stats(self) -> dict[str, int]:
         """Return node counts per label and total relationship count."""
         labels = [

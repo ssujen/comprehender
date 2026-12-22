@@ -230,6 +230,7 @@ class OllamaOpenAIClient:
         self._supports_json_schema = True
         self._supports_think_param = True
         self._supports_reasoning_effort = True
+        self._supports_native_tools = True
         self._use_ollama_native: bool | None = None
 
     def _ollama_root(self) -> str:
@@ -756,6 +757,107 @@ class OllamaOpenAIClient:
             token = getattr(delta, "content", None) or ""
             if token:
                 yield token
+
+    @retry(
+        retry=retry_if_exception_type(_RETRYABLE_ERRORS),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=1, max=8),
+        reraise=True,
+    )
+    def complete_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """Call OpenAI-compatible chat completions with native `tools`.
+
+        Returns a dict with:
+        - `supported`: False if the endpoint rejected native tool calling (caller should fall back to JSON mode)
+        - `content`: assistant text content (stripped of inline `<think>` blocks)
+        - `tool_calls`: list of `{id, name, arguments_raw}` dicts
+        - `finish_reason`: completion finish reason
+        """
+        if not self._supports_native_tools:
+            return {"supported": False, "content": "", "tool_calls": [], "finish_reason": "fallback"}
+
+        temp = self.settings.llm_temperature if temperature is None else temperature
+        tok_limit = self.settings.llm_max_tokens if max_tokens is None else max_tokens
+
+        for _ in range(2):
+            kwargs: dict[str, Any] = {
+                "model": self.settings.llm_model,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": "auto",
+                "temperature": temp,
+                "max_tokens": tok_limit,
+            }
+            if not self.settings.llm_think and self._supports_reasoning_effort:
+                kwargs["reasoning_effort"] = "none"
+
+            try:
+                completion = self.client.chat.completions.create(**kwargs)
+                choice = completion.choices[0]
+                msg = choice.message
+                raw_calls = getattr(msg, "tool_calls", None) or []
+                parsed_calls: list[dict[str, Any]] = []
+                for idx, tc in enumerate(raw_calls):
+                    fn = getattr(tc, "function", None)
+                    if fn is None and isinstance(tc, dict):
+                        fn = tc.get("function") or {}
+                        tc_id = str(tc.get("id") or f"call_{idx}")
+                        fn_name = str(fn.get("name") or "")
+                        fn_args = str(fn.get("arguments") or "{}")
+                    else:
+                        tc_id = str(getattr(tc, "id", None) or f"call_{idx}")
+                        fn_name = str(getattr(fn, "name", "") or "")
+                        fn_args = str(getattr(fn, "arguments", "{}") or "{}")
+                    if fn_name:
+                        parsed_calls.append(
+                            {"id": tc_id, "name": fn_name, "arguments_raw": fn_args}
+                        )
+                content = self._strip_think_blocks(str(getattr(msg, "content", None) or ""))
+                return {
+                    "supported": True,
+                    "content": content,
+                    "tool_calls": parsed_calls,
+                    "finish_reason": str(choice.finish_reason or "stop"),
+                }
+            except BadRequestError as exc:
+                err_text = str(exc).lower()
+                if self._supports_reasoning_effort and (
+                    "reasoning" in err_text or "unrecognized" in err_text or "extra" in err_text
+                ):
+                    self._supports_reasoning_effort = False
+                    continue
+                if any(
+                    tok in err_text
+                    for tok in ("tool", "function", "does not support", "unsupported", "invalid_request")
+                ):
+                    self._supports_native_tools = False
+                    return {
+                        "supported": False,
+                        "content": "",
+                        "tool_calls": [],
+                        "finish_reason": "fallback",
+                    }
+                raise
+            except APIStatusError as exc:
+                if exc.status_code in {400, 404, 422, 501}:
+                    self._supports_native_tools = False
+                    return {
+                        "supported": False,
+                        "content": "",
+                        "tool_calls": [],
+                        "finish_reason": "fallback",
+                    }
+                raise
+
+        self._supports_native_tools = False
+        return {"supported": False, "content": "", "tool_calls": [], "finish_reason": "fallback"}
 
     def embed_texts(
         self,
