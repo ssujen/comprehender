@@ -232,6 +232,7 @@ class OllamaOpenAIClient:
         self._supports_reasoning_effort = True
         self._supports_native_tools = True
         self._use_ollama_native: bool | None = None
+        self._retry_max_tokens_override: int | None = None
 
     def _ollama_root(self) -> str:
         base = self.settings.llm_base_url.rstrip("/")
@@ -366,7 +367,7 @@ class OllamaOpenAIClient:
                 "options": {
                     "temperature": self.settings.llm_temperature,
                     "num_ctx": self.settings.llm_num_ctx,
-                    "num_predict": self.settings.llm_max_tokens,
+                    "num_predict": self._retry_max_tokens_override or self.settings.llm_max_tokens,
                 },
             }
             if self._supports_think_param:
@@ -446,7 +447,7 @@ class OllamaOpenAIClient:
                 "model": self.settings.llm_model,
                 "messages": oai_messages,
                 "temperature": self.settings.llm_temperature,
-                "max_tokens": self.settings.llm_max_tokens,
+                "max_tokens": self._retry_max_tokens_override or self.settings.llm_max_tokens,
                 "response_format": response_format,
             }
             if not self.settings.llm_think and self._supports_reasoning_effort:
@@ -534,7 +535,8 @@ class OllamaOpenAIClient:
         enriched_system = (
             f"{system_prompt.strip()}\n\n"
             "OUTPUT RULES:\n"
-            "- Respond ONLY with a single valid JSON object matching the required schema.\n"
+            "- Respond ONLY with a single valid, compact JSON object matching the required schema (avoid excess whitespace/indentation).\n"
+            "- Keep summaries and descriptions concise (1 short sentence each).\n"
             "- Do not include markdown prose, explanations, or comments outside JSON.\n"
             f"- JSON Schema: {schema_json}"
         )
@@ -552,52 +554,57 @@ class OllamaOpenAIClient:
         last_error: Exception | None = None
         last_finish_reason = "unknown"
         last_raw_snippet = ""
-        for attempt in range(self.settings.llm_max_retries):
-            raw_text, finish_reason = self._chat_completion(messages, response_model)
-            last_finish_reason = finish_reason
-            try:
-                if not raw_text.strip() and finish_reason == "length":
-                    raise ValueError(
-                        "Model hit token limit (finish_reason='length') before emitting JSON output."
-                    )
-                payload = extract_json_payload(raw_text)
-                parsed = json.loads(payload)
-                return response_model.model_validate(parsed)
-            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
-                last_error = exc
-                last_raw_snippet = raw_text.strip()[:200]
-                if attempt + 1 >= self.settings.llm_max_retries:
-                    break
-                if finish_reason == "length":
-                    # Avoid bloating context with a truncated JSON blob; retry fresh with a conciseness hint.
-                    messages = [
-                        *base_messages,
-                        {
-                            "role": "user",
-                            "content": (
-                                "Your previous JSON response was cut off at the token limit before finishing. "
-                                "Return ONLY a single complete, valid JSON object matching the schema. "
-                                "Keep summaries concise (1 short sentence each) and include only the most "
-                                "important items so the JSON completes cleanly."
-                            ),
-                        },
-                    ]
-                else:
-                    echoed = (
-                        raw_text
-                        if len(raw_text) <= 4000
-                        else f"{raw_text[:2000]}\n...[truncated]...\n{raw_text[-1000:]}"
-                    )
-                    messages.append({"role": "assistant", "content": echoed})
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                f"Your previous JSON failed validation with error:\n{exc}\n\n"
-                                "Fix the JSON and return ONLY a single valid JSON object matching the schema."
-                            ),
-                        }
-                    )
+        current_max_tokens = self.settings.llm_max_tokens
+        try:
+            for attempt in range(self.settings.llm_max_retries):
+                self._retry_max_tokens_override = current_max_tokens
+                raw_text, finish_reason = self._chat_completion(messages, response_model)
+                last_finish_reason = finish_reason
+                try:
+                    if not raw_text.strip() and finish_reason == "length":
+                        raise ValueError(
+                            "Model hit token limit (finish_reason='length') before emitting JSON output."
+                        )
+                    payload = extract_json_payload(raw_text)
+                    parsed = json.loads(payload)
+                    return response_model.model_validate(parsed)
+                except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                    last_error = exc
+                    last_raw_snippet = raw_text.strip()[:200]
+                    if attempt + 1 >= self.settings.llm_max_retries:
+                        break
+                    if finish_reason == "length":
+                        # Bump max_tokens and demand compact JSON with capped array sizes so it completes cleanly.
+                        current_max_tokens = min(int(current_max_tokens * 2), 16384)
+                        messages = [
+                            *base_messages,
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Your previous JSON response was cut off at the token limit before finishing. "
+                                    "Return ONLY a single complete, MINIFIED (single-line, no pretty indentation) valid JSON object matching the schema. "
+                                    "Include at most the 5 most important items per array and keep every summary to <= 15 words so the JSON closes cleanly."
+                                ),
+                            },
+                        ]
+                    else:
+                        echoed = (
+                            raw_text
+                            if len(raw_text) <= 4000
+                            else f"{raw_text[:2000]}\n...[truncated]...\n{raw_text[-1000:]}"
+                        )
+                        messages.append({"role": "assistant", "content": echoed})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Your previous JSON failed validation with error:\n{exc}\n\n"
+                                    "Fix the JSON and return ONLY a single valid JSON object matching the schema."
+                                ),
+                            }
+                        )
+        finally:
+            self._retry_max_tokens_override = None
 
         detail = f" (finish_reason={last_finish_reason}"
         if last_raw_snippet:

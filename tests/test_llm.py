@@ -131,7 +131,7 @@ def test_openai_fallback_when_not_ollama(monkeypatch: pytest.MonkeyPatch) -> Non
             choice = SimpleNamespace(message=msg, finish_reason="stop")
             return SimpleNamespace(choices=[choice])
 
-    client = OllamaOpenAIClient(Settings(llm_base_url="https://api.example.com/v1"))
+    client = OllamaOpenAIClient(Settings(_env_file=None, llm_base_url="https://api.example.com/v1"))
     client.client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))  # type: ignore[assignment]
 
     result = client.complete_structured("sys", "user", CastExtractionResult)
@@ -166,6 +166,33 @@ def test_truncation_retry_resets_messages_and_handles_empty_length_output(
     assert len(seen_messages[1]) == 3
     assert len(seen_messages[2]) == 3
     assert all(m["role"] != "assistant" for m in seen_messages[2])
+
+
+def test_length_truncation_bumps_max_tokens_and_resets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(httpx, "get", lambda url, timeout=2.0: _mock_response(404, "not found"))
+    seen_max_tokens: list[int] = []
+    responses = [
+        ('{"characters": [{"name": "Edmond"', "length"),
+        ('{"characters": [{"name": "Edmond Dantes"}], "organizations": []}', "stop"),
+    ]
+
+    class FakeCompletions:
+        def create(self, **kwargs: Any) -> Any:
+            seen_max_tokens.append(int(kwargs["max_tokens"]))
+            text, finish = responses.pop(0)
+            msg = SimpleNamespace(content=text)
+            choice = SimpleNamespace(message=msg, finish_reason=finish)
+            return SimpleNamespace(choices=[choice])
+
+    client = OllamaOpenAIClient(
+        Settings(_env_file=None, llm_base_url="https://api.example.com/v1", llm_max_tokens=4096)
+    )
+    client.client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))  # type: ignore[assignment]
+
+    result = client.complete_structured("sys", "user", CastExtractionResult)
+    assert [c.name for c in result.characters] == ["Edmond Dantes"]
+    assert seen_max_tokens == [4096, 8192]
+    assert client._retry_max_tokens_override is None
 
 
 def test_ollama_vision_structured_sends_images_field(

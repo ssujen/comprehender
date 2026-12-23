@@ -179,6 +179,7 @@ class ExtractionPipeline:
             "- `world_elements`: societal norms, laws/rules, institutions, beliefs, technologies/magic, "
             "economic structures, historical eras, or recurring themes that define how this world works.\n"
             "- `entity_locations`: link characters/organizations to locations where they live, operate, or appear.\n"
+            "- Be selective and concise (at most 6 key locations, 6 key events, 6 world_elements, and 10 entity_locations per chunk; 1 concise sentence per summary).\n"
             "- Keep entries grounded in the passage; return empty lists if nothing applies.\n"
             f"{lang_rule}"
         )
